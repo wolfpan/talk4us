@@ -845,6 +845,64 @@ const hotwordsRateLimiter = rateLimit({
     }
 });
 
+// =========================================
+// 4.6 每周热词定期预加载
+// 热词按自然周懒生成：用户的第一个请求要现场跑 Tavily 检索 + AI 生成（最长 150s），
+// 网站长期无访问后再打开，落到新的一周就会非常慢。改为后台定时预生成：
+//   1. 启动预热：服务启动/重启后补齐本周缺失的语言；
+//   2. 跨周预生成：每周一 00:10（服务器本地时区，与 isoWeekKey 的本地日期口径一致）；
+//   3. 兜底巡检：每小时整点仅补缺失语言（覆盖生成失败、中途重启），齐全时零 AI 开销。
+// 生成复用 getHotwords：与用户请求共享 hotwordsInflight，并发的两者只跑一次，不重复消耗额度。
+// 可选环境变量：
+//   HOTWORDS_PRELOAD_DISABLED  设为 1 关闭全部预加载
+//   HOTWORDS_PRELOAD_CRON      跨周时间表，默认 "10 0 * * 1"（每周一 00:10）
+// =========================================
+(function initHotwordsPreload() {
+    if (process.env.HOTWORDS_PRELOAD_DISABLED === '1') return;
+
+    const cron = require('node-cron');
+    const LANGS = ['zh', 'en', 'jp'];
+    const log = (...args) => console.log('[hotwords-preload]', ...args);
+    let running = false; // 预加载自身不重叠执行（用户请求的并发由 hotwordsInflight 去重）
+
+    async function ensureHotwords(reason) {
+        if (running) return;
+        running = true;
+        try {
+            const weekKey = isoWeekKey();
+            const missing = LANGS.filter(lang => !hotwordsMemCache.has(`${lang}@${weekKey}`));
+            if (!missing.length) {
+                if (reason !== 'hourly') log(`本周词库已就绪（${weekKey}），无需预生成`);
+                return;
+            }
+            log(`开始预生成（${reason}，${weekKey}）：${missing.join(' / ')}`);
+            // 顺序生成各语言：免费档引擎对并发不友好，串行更稳
+            for (const lang of missing) {
+                if (hotwordsMemCache.has(`${lang}@${weekKey}`)) continue;
+                try {
+                    const words = await getHotwords(lang);
+                    log(`[${lang}] 完成，${words.length} 词`);
+                } catch (e) {
+                    // 单语失败不影响其余语言，交由每小时巡检重试
+                    log(`[${lang}] 生成失败（下次巡检重试）:`,
+                        e.response ? JSON.stringify(e.response.data).slice(0, 200) : e.message);
+                }
+            }
+        } catch (e) {
+            log('预加载异常:', e.message);
+        } finally {
+            running = false;
+        }
+    }
+
+    const weeklyExpr = process.env.HOTWORDS_PRELOAD_CRON || '10 0 * * 1';
+    cron.schedule(weeklyExpr, () => ensureHotwords('weekly'));
+    cron.schedule('0 * * * *', () => ensureHotwords('hourly'));
+    // 启动后延迟执行：等服务就绪，且重启时若恰逢跨周可立即自愈
+    setTimeout(() => ensureHotwords('startup'), 20 * 1000);
+    log(`已启用（跨周: ${weeklyExpr}，兜底巡检: 每小时整点，启动预热: 20 秒后）`);
+})();
+
 // 模型列表接口：供前端下拉框动态渲染（不含任何密钥信息）
 app.get('/api/models', (req, res) => {
     const cfg = loadConfig();
